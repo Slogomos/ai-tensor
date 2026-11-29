@@ -13,7 +13,10 @@ CXXFLAGS = -std=c++17 -Wall -O2 -fopenmp -Iheaders
 SRC = src/main.cpp
 HEADERS = $(wildcard headers/*.h)
 
-.PHONY: all run clean
+TEST_SRC = tests/gradcheck.cpp
+TEST_TARGET = gradcheck
+
+.PHONY: all run test clean
 
 all: $(TARGET)
 
@@ -23,5 +26,11 @@ $(TARGET): $(SRC) $(HEADERS)
 run: $(TARGET)
 	$(RUN)
 
+$(TEST_TARGET): $(TEST_SRC) $(HEADERS)
+	$(CXX) $(CXXFLAGS) $(TEST_SRC) -o $(TEST_TARGET)
+
+test: $(TEST_TARGET)
+	./$(TEST_TARGET)
+
 clean:
-	$(RM) $(TARGET)
+	$(RM) $(TARGET) $(TEST_TARGET)
