@@ -1,0 +1,17 @@
+[
+  {
+    "file": "src/main.cpp",
+    "arguments": [
+      "/usr/bin/g++",
+      "-std=c++17",
+      "-Wall",
+      "-O2",
+      "-Iheaders",
+      "src/main.cpp",
+      "-o",
+      "main"
+    ],
+    "directory": "/home/k4t3/dev/projects/test-ai",
+    "output": "main"
+  }
+]
