@@ -9,7 +9,7 @@ else
 endif
 
 CXX = g++
-CXXFLAGS = -std=c++17 -Wall -O2 -Iheaders
+CXXFLAGS = -std=c++17 -Wall -O2 -fopenmp -Iheaders
 SRC = src/main.cpp
 HEADERS = $(wildcard headers/*.h)
 

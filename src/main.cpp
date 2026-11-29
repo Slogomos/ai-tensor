@@ -1,102 +1,132 @@
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <numeric>
 #include <random>
-#include <sstream>
 #include <string>
 #include <vector>
+
 #include "ai.h"
-
+ 
 // ---------------------------------------------------------------------------
-// A dataset: one row of pixels per image, plus the digit each image shows
+// CIFAR-10: 32x32 colour photos, each showing one of 10 classes.
+// Each .bin file holds 10,000 records of 3,073 bytes:
+//   1 byte label (0-9), then 1,024 red, 1,024 green and 1,024 blue bytes
+//   (each colour is 32 rows of 32 pixels, starting top-left).
 // ---------------------------------------------------------------------------
+constexpr uint32_t CHANNELS = 3, SIDE = 32;
+constexpr uint32_t PIXELS = CHANNELS * SIDE * SIDE; // 3,072 numbers per image
+ 
 struct Dataset {
-  std::vector<std::vector<double>> X; // X[i] = the 64 pixels of image i
-  std::vector<uint32_t> Y;            // Y[i] = the digit (0-9) image i shows
+  std::vector<uint8_t> X;  // image i is X[i * PIXELS] to X[(i + 1) * PIXELS - 1]
+  std::vector<uint32_t> Y; // Y[i] = the class (0-9) image i shows
+  size_t size() const { return Y.size(); }
 };
-
+ 
 // A group of images packed into one tensor for the network.
 struct Batch {
-  AD::Value_T X;           // [n, 64], one image per row
+  AD::Value_T X;           // [n, 3072], one image per row
   std::vector<uint32_t> Y; // the n labels
 };
  
-// Reads a CSV with no header: column 1 is the label, the rest are pixels.
-Dataset load_csv(const std::string &path) {
-  std::ifstream file(path);
+// Adds every image in one CIFAR-10 .bin file to d.
+void load_cifar_file(const std::string &path, Dataset &d) {
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
   if (!file) {
     std::fprintf(stderr, "Could not open %s\n", path.c_str());
     std::exit(1);
   }
  
-  Dataset d;
-  std::string line, cell;
-  while (std::getline(file, line)) {
-    if (line.empty())
-      continue;
-    std::stringstream row(line);
- 
-    std::getline(row, cell, ','); // first column -> label
-    d.Y.push_back((uint32_t)std::stod(cell));
- 
-    std::vector<double> pixels; // remaining columns -> pixels
-    while (std::getline(row, cell, ','))
-      pixels.push_back(std::stod(cell));
-    d.X.push_back(pixels);
+  const size_t record = 1 + PIXELS;
+  const size_t bytes = size_t(file.tellg());
+  if (bytes == 0 || bytes % record != 0) {
+    std::fprintf(stderr, "%s is not a CIFAR-10 .bin file\n", path.c_str());
+    std::exit(1);
   }
-  return d;
+ 
+  std::vector<uint8_t> raw(bytes);
+  file.seekg(0);
+  file.read(reinterpret_cast<char *>(raw.data()), bytes);
+ 
+  for (size_t at = 0; at < bytes; at += record) {
+    d.Y.push_back(raw[at]);
+    d.X.insert(d.X.end(), raw.begin() + at + 1, raw.begin() + at + record);
+  }
 }
+ 
+// Reads the class names (airplane, automobile, ...), one per line.
+std::vector<std::string> load_class_names(const std::string &path) {
+  std::ifstream file(path);
+  std::vector<std::string> names;
+  std::string line;
+  while (std::getline(file, line))
+    if (!line.empty())
+      names.push_back(line);
+  return names;
+}
+ 
+// The average and spread of each colour across CIFAR-10's training images.
+// Shifting every colour to average 0 and spread 1 makes training steadier.
+constexpr double MEAN[CHANNELS] = {0.4914, 0.4822, 0.4465};
+constexpr double STD[CHANNELS] = {0.2470, 0.2435, 0.2616};
  
 // Packs the images at the given row numbers into one batch.
 Batch make_batch(const Dataset &d, const std::vector<size_t> &rows) {
   const uint32_t n = uint32_t(rows.size());
-  const uint32_t pixels_per_image = uint32_t(d.X[rows[0]].size());
-
-  std::vector<double> pixels;
-  pixels.reserve(size_t(n) * pixels_per_image);
-
+  std::vector<double> pixels(size_t(n) * PIXELS);
+ 
   Batch b;
-  for (size_t r : rows) {
-    pixels.insert(pixels.end(), d.X[r].begin(), d.X[r].end());
-    b.Y.push_back(d.Y[r]);
+  for (size_t k = 0; k < n; k++) {
+    const uint8_t *img = &d.X[rows[k] * PIXELS];
+    double *out = &pixels[k * PIXELS];
+ 
+    for (uint32_t i = 0; i < PIXELS; i++) {
+      const uint32_t c = i / (SIDE * SIDE); // which colour this byte is
+      out[i] = (img[i] / 255.0 - MEAN[c]) / STD[c];
+    }
+    b.Y.push_back(d.Y[rows[k]]);
   }
-  b.X = AD::Value_T(std::move(pixels), {n, pixels_per_image});
+  b.X = AD::Value_T(std::move(pixels), {n, PIXELS});
   return b;
 }
-
-// Every image in the dataset as one batch.
-Batch make_batch(const Dataset &d) {
-  std::vector<size_t> rows(d.X.size());
-  std::iota(rows.begin(), rows.end(), 0);
+ 
+// `count` images in a row, starting at image `first`.
+Batch make_batch(const Dataset &d, size_t first, size_t count) {
+  std::vector<size_t> rows(count);
+  std::iota(rows.begin(), rows.end(), first);
   return make_batch(d, rows);
 }
-
-// Fraction of images the network labels correctly (all in one pass).
-double accuracy(const network &net, const Batch &all) {
-  std::vector<uint32_t> guesses = net.prediction(all.X);
+ 
+// Fraction of the first `limit` images the network labels correctly. Checks
+// 1,000 at a time so the whole dataset never has to sit in memory as doubles.
+double accuracy(const network &net, const Dataset &d, size_t limit) {
+  const size_t n = std::min(limit, d.size());
   size_t correct = 0;
-  for (size_t i = 0; i < guesses.size(); i++)
-    correct += (guesses[i] == all.Y[i]);
-  return double(correct) / guesses.size();
+ 
+  for (size_t start = 0; start < n; start += 1000) {
+    Batch b = make_batch(d, start, std::min<size_t>(1000, n - start));
+    std::vector<uint32_t> guesses = net.prediction(b.X);
+    for (size_t i = 0; i < guesses.size(); i++)
+      correct += (guesses[i] == b.Y[i]);
+  }
+  return double(correct) / n;
 }
  
 // ---------------------------------------------------------------------------
 // Training: `epochs` full passes over the training set, in shuffled
-// mini-batches, checking test accuracy after each pass.
+// mini-batches, checking accuracy after each pass.
 // ---------------------------------------------------------------------------
 void fit(network &net, const Dataset &train, const Dataset &test, int epochs,
          size_t batch_size, double lr) {
-  std::vector<size_t> order(train.X.size());
+  std::vector<size_t> order(train.size());
   std::iota(order.begin(), order.end(), 0); // 0, 1, 2, ..., N-1
   std::mt19937 rng(42);
-
-  const Batch all_train = make_batch(train); // for measuring accuracy
-  const Batch all_test = make_batch(test);
  
   for (int epoch = 1; epoch <= epochs; epoch++) {
+    auto started = std::chrono::steady_clock::now();
     std::shuffle(order.begin(), order.end(), rng); // new order every epoch
  
     double total_loss = 0.0;
@@ -110,55 +140,73 @@ void fit(network &net, const Dataset &train, const Dataset &test, int epochs,
       net.step(lr); // one weight update per batch
     }
  
-    std::printf("epoch %2d   train loss %.4f   train acc %5.1f%%   test acc %5.1f%%\n",
-                epoch, total_loss / train.X.size(), 100 * accuracy(net, all_train),
-                100 * accuracy(net, all_test));
+    // Train accuracy uses the first 10,000 training images, to save time.
+    double train_acc = accuracy(net, train, 10000);
+    double test_acc = accuracy(net, test, test.size());
+    double seconds = std::chrono::duration<double>(
+                         std::chrono::steady_clock::now() - started).count();
+ 
+    std::printf("epoch %2d   train loss %.4f   train acc %5.1f%%   test acc "
+                "%5.1f%%   (%.0f s)\n",
+                epoch, total_loss / train.size(), 100 * train_acc,
+                100 * test_acc, seconds);
+    std::fflush(stdout); // show each epoch right away, even when logging to a file
   }
 }
  
-// Prints an 8x8 image as text so you can see the digit.
-void draw(const std::vector<double> &img) {
+// Prints a photo as grey text, 32 characters wide by 16 tall. Each character
+// covers two pixel rows, because characters are about twice as tall as wide.
+void draw(const Dataset &d, size_t i) {
   const char *shades = " .:-=+*#%@";
-  for (int r = 0; r < 8; r++) {
+  const uint8_t *img = &d.X[i * PIXELS];
+ 
+  for (uint32_t r = 0; r < SIDE; r += 2) {
     std::printf("    ");
-    for (int c = 0; c < 8; c++) {
-      int s = (int)(img[r * 8 + c] * 9.0 + 0.5);
-      std::printf("%c%c", shades[s], shades[s]);
+    for (uint32_t c = 0; c < SIDE; c++) {
+      double grey = 0.0;
+      for (uint32_t ch = 0; ch < CHANNELS; ch++)
+        grey += img[(ch * SIDE + r) * SIDE + c] + img[(ch * SIDE + r + 1) * SIDE + c];
+      grey /= 255.0 * CHANNELS * 2; // 0 (black) to 1 (white)
+ 
+      std::printf("%c", shades[int(grey * 9.0 + 0.5)]);
     }
     std::printf("\n");
   }
 }
  
 int main(int argc, char **argv) {
-  std::string train_path = argc > 1 ? argv[1] : "data/digits_train.csv";
-  std::string test_path = argc > 2 ? argv[2] : "data/digits_test.csv";
+  std::string dir = argc > 1 ? argv[1] : "data/cifar-10-batches-bin";
  
   srand(42); // same starting weights every run
  
-  // 1) Load the data
-  Dataset train = load_csv(train_path);
-  Dataset test = load_csv(test_path);
-  std::printf("Loaded %zu training images and %zu test images\n\n",
-              train.X.size(), test.X.size());
+  // 1) Load the data: 5 training files of 10,000 images, and 1 test file
+  Dataset train, test;
+  for (int i = 1; i <= 5; i++)
+    load_cifar_file(dir + "/data_batch_" + std::to_string(i) + ".bin", train);
+  load_cifar_file(dir + "/test_batch.bin", test);
+  std::vector<std::string> names = load_class_names(dir + "/batches.meta.txt");
  
-  // 2) Build the network: 64 pixels in -> 32 hidden -> 10 outputs (one per digit)
-  network net({64, 32, 16, 10});
+  std::printf("Loaded %zu training images and %zu test images\n\n",
+              train.size(), test.size());
+ 
+  // 2) Build the network: 3,072 numbers in -> 256 -> 128 -> 10 outputs
+  network net({PIXELS, 256, 128, 10});
  
   // 3) Train it
-  fit(net, train, test, /*epochs=*/20, /*batch_size=*/16, /*lr=*/0.05);
+  fit(net, train, test, /*epochs=*/10, /*batch_size=*/32, /*lr=*/0.01);
  
   // 4) Use it: ask the trained network about a few test images
   for (size_t i : {0, 1, 2}) {
-    const std::vector<double> &img = test.X[i];
+    Batch one = make_batch(test, i, 1); // a batch of one image: [1, 3072]
  
-    Batch one = make_batch(test, {i}); // a batch of one image: [1, 64]
-
     AD::Value_T probs = AD::softmax(net.run(one.X)); // scores -> probabilities
     uint32_t guess = net.prediction(one.X)[0];
  
     std::printf("\nTest image %zu:\n", i);
-    draw(img);
-    std::printf("    network says %u (%.1f%% sure), true label is %u\n", guess,
-                100 * probs.data()[guess], test.Y[i]);
+    draw(test, i);
+    std::printf("    network says %s (%.1f%% sure), it is a %s\n",
+                names[guess].c_str(), 100 * probs.data()[guess],
+                names[test.Y[i]].c_str());
   }
 }
+
