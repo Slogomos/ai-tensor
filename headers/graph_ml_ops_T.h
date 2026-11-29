@@ -123,7 +123,22 @@ inline void backward_cross_entropy(Tensor &self) {
   }
 }
 
-// meta = {N, K, M}, cache = labels
+// out[r, m] = A[r, m] + b[m]
+inline void backward_add_bias(Tensor &self) {
+  Tensor &A = *self.parents[0];
+  Tensor &b = *self.parents[1];
+  const size_t M = b.data.size();
+  const size_t rows = self.data.size() / M;
+
+  for (size_t r = 0; r < rows; r++)
+    for (size_t m = 0; m < M; m++) {
+      const double g = self.gradient[r * M + m];
+      A.gradient[r * M + m] += g;
+      b.gradient[m] += g;
+    }
+}
+
+// meta = {N, K, M}
 inline void backward_matmul(Tensor &self) {
   Tensor &A = *self.parents[0];
   Tensor &B = *self.parents[1];
@@ -261,6 +276,25 @@ inline Value_T matmul(const Value_T &A, const Value_T &B) {
   out->meta = {N, K, M};
   out->parents = {A.tensor, B.tensor};
   out->local_backward = &OP::backward_matmul;
+  return Value_T(std::move(out));
+}
+
+// adds the bias vector b (size M) to every row of A (shape [..., M])
+inline Value_T add_bias(const Value_T &A, const Value_T &b) {
+  OP::check(!A.shape().empty() && A.shape().back() == b.size(),
+            "AD::add_bias: bias size must equal A's last dimension");
+  const size_t M = b.size();
+  const size_t rows = A.size() / M;
+
+  auto out = std::make_shared<Tensor>();
+  out->shape = A.shape();
+  out->data.resize(A.size());
+  for (size_t r = 0; r < rows; r++)
+    for (size_t m = 0; m < M; m++)
+      out->data[r * M + m] = A.data()[r * M + m] + b.data()[m];
+
+  out->parents = {A.tensor, b.tensor};
+  out->local_backward = &OP::backward_add_bias;
   return Value_T(std::move(out));
 }
 

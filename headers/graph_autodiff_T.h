@@ -105,7 +105,7 @@ inline void backward(const std::shared_ptr<Tensor> &tensor) {
 
   while (!stack.empty()) {
     Tensor *n = stack.back().first;
-    int i = stack.back().second;
+    size_t i = stack.back().second;
 
     if (i < n->parents.size()) {
       stack.back().second = i + 1;
