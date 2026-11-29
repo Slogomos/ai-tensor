@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -14,7 +15,13 @@
 // ---------------------------------------------------------------------------
 struct Dataset {
   std::vector<std::vector<double>> X; // X[i] = the 64 pixels of image i
-  std::vector<size_t> Y;              // Y[i] = the digit (0-9) image i shows
+  std::vector<uint32_t> Y;            // Y[i] = the digit (0-9) image i shows
+};
+
+// A group of images packed into one tensor for the network.
+struct Batch {
+  AD::Value_T X;           // [n, 64], one image per row
+  std::vector<uint32_t> Y; // the n labels
 };
  
 // Reads a CSV with no header: column 1 is the label, the rest are pixels.
@@ -33,7 +40,7 @@ Dataset load_csv(const std::string &path) {
     std::stringstream row(line);
  
     std::getline(row, cell, ','); // first column -> label
-    d.Y.push_back((size_t)std::stod(cell));
+    d.Y.push_back((uint32_t)std::stod(cell));
  
     std::vector<double> pixels; // remaining columns -> pixels
     while (std::getline(row, cell, ','))
@@ -43,12 +50,37 @@ Dataset load_csv(const std::string &path) {
   return d;
 }
  
-// Fraction of images the network labels correctly.
-double accuracy(const network &net, const Dataset &d) {
+// Packs the images at the given row numbers into one batch.
+Batch make_batch(const Dataset &d, const std::vector<size_t> &rows) {
+  const uint32_t n = uint32_t(rows.size());
+  const uint32_t pixels_per_image = uint32_t(d.X[rows[0]].size());
+
+  std::vector<double> pixels;
+  pixels.reserve(size_t(n) * pixels_per_image);
+
+  Batch b;
+  for (size_t r : rows) {
+    pixels.insert(pixels.end(), d.X[r].begin(), d.X[r].end());
+    b.Y.push_back(d.Y[r]);
+  }
+  b.X = AD::Value_T(std::move(pixels), {n, pixels_per_image});
+  return b;
+}
+
+// Every image in the dataset as one batch.
+Batch make_batch(const Dataset &d) {
+  std::vector<size_t> rows(d.X.size());
+  std::iota(rows.begin(), rows.end(), 0);
+  return make_batch(d, rows);
+}
+
+// Fraction of images the network labels correctly (all in one pass).
+double accuracy(const network &net, const Batch &all) {
+  std::vector<uint32_t> guesses = net.prediction(all.X);
   size_t correct = 0;
-  for (size_t i = 0; i < d.X.size(); i++)
-    correct += (net.prediction(d.X[i]) == d.Y[i]);
-  return double(correct) / d.X.size();
+  for (size_t i = 0; i < guesses.size(); i++)
+    correct += (guesses[i] == all.Y[i]);
+  return double(correct) / guesses.size();
 }
  
 // ---------------------------------------------------------------------------
@@ -60,6 +92,9 @@ void fit(network &net, const Dataset &train, const Dataset &test, int epochs,
   std::vector<size_t> order(train.X.size());
   std::iota(order.begin(), order.end(), 0); // 0, 1, 2, ..., N-1
   std::mt19937 rng(42);
+
+  const Batch all_train = make_batch(train); // for measuring accuracy
+  const Batch all_test = make_batch(test);
  
   for (int epoch = 1; epoch <= epochs; epoch++) {
     std::shuffle(order.begin(), order.end(), rng); // new order every epoch
@@ -67,16 +102,17 @@ void fit(network &net, const Dataset &train, const Dataset &test, int epochs,
     double total_loss = 0.0;
     for (size_t start = 0; start < order.size(); start += batch_size) {
       size_t end = std::min(start + batch_size, order.size());
+      Batch batch = make_batch(train, std::vector<size_t>(order.begin() + start,
+                                                          order.begin() + end));
  
       net.zero_grad();
-      for (size_t k = start; k < end; k++)
-        total_loss += net.accumulate(train.X[order[k]], train.Y[order[k]]);
-      net.step(lr, end - start); // one weight update per batch
+      total_loss += net.accumulate(batch.X, batch.Y) * (end - start);
+      net.step(lr); // one weight update per batch
     }
  
     std::printf("epoch %2d   train loss %.4f   train acc %5.1f%%   test acc %5.1f%%\n",
-                epoch, total_loss / train.X.size(), 100 * accuracy(net, train),
-                100 * accuracy(net, test));
+                epoch, total_loss / train.X.size(), 100 * accuracy(net, all_train),
+                100 * accuracy(net, all_test));
   }
 }
  
@@ -115,12 +151,14 @@ int main(int argc, char **argv) {
   for (size_t i : {0, 1, 2}) {
     const std::vector<double> &img = test.X[i];
  
-    std::vector<AD::Value> probs = AD::softmax(net.run(img)); // scores -> probabilities
-    size_t guess = net.prediction(img);
+    Batch one = make_batch(test, {i}); // a batch of one image: [1, 64]
+
+    AD::Value_T probs = AD::softmax(net.run(one.X)); // scores -> probabilities
+    uint32_t guess = net.prediction(one.X)[0];
  
     std::printf("\nTest image %zu:\n", i);
     draw(img);
-    std::printf("    network says %zu (%.1f%% sure), true label is %zu\n", guess,
-                100 * probs[guess].data(), test.Y[i]);
+    std::printf("    network says %u (%.1f%% sure), true label is %u\n", guess,
+                100 * probs.data()[guess], test.Y[i]);
   }
 }
