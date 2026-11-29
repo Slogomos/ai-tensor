@@ -17,7 +17,7 @@ inline void check(bool ok, const char *msg) {
     throw std::invalid_argument(msg);
 }
 
-inline void transpose(size_t C, size_t R, const double *in, double *out) {
+inline void transpose(size_t R, size_t C, const double *in, double *out) {
   for (size_t r = 0; r < R; r++)
     for (size_t c = 0; c < C; c++)
       out[c * R + r] = in[r * C + c];
@@ -27,7 +27,7 @@ inline void transpose(size_t C, size_t R, const double *in, double *out) {
 inline void gemm(size_t M, size_t N, size_t K, const double *A, const double *B,
                  double *C) {
   for (size_t i = 0; i < M; i++)
-    for (size_t k = 0; k < N; k++) {
+    for (size_t k = 0; k < K; k++) {
       const double a = A[i * K + k];
       if (a == 0.0)
         continue;
@@ -67,7 +67,7 @@ inline void col2im(const double *col, size_t C, size_t H, size_t W, size_t KH,
                    size_t KW, size_t S, size_t P, size_t OH, size_t OW,
                    double *x) {
   for (size_t c = 0; c < C; c++)
-    for (size_t kh = 0; kh < KH; KH++)
+    for (size_t kh = 0; kh < KH; kh++)
       for (size_t kw = 0; kw < KW; kw++)
         for (size_t oh = 0; oh < OH; oh++)
           for (size_t ow = 0; ow < OW; ow++) {
@@ -138,7 +138,7 @@ inline void backward_matmul(Tensor &self) {
   transpose(K, M, B.data.data(), BT.data());
   gemm(N, K, M, g, BT.data(), A.gradient.data());
 
-  std::vector<double> AT(M * K);
+  std::vector<double> AT(K*N);
   transpose(N, K, A.data.data(), AT.data());
   gemm(K, M, N, AT.data(), g, B.gradient.data());
 }
