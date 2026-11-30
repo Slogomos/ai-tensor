@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "ai.h"
+#include "augment.h"
  
 // ---------------------------------------------------------------------------
 // CIFAR-10: 32x32 colour photos, each showing one of 10 classes.
@@ -28,7 +29,7 @@ struct Dataset {
  
 // A group of images packed into one tensor for the network.
 struct Batch {
-  AD::Value_T X;           // [n, 3072], one image per row
+  AD::Value_T X;           // [n, 3, 32, 32]: n images, 3 colours of 32x32
   std::vector<uint32_t> Y; // the n labels
 };
  
@@ -73,23 +74,33 @@ std::vector<std::string> load_class_names(const std::string &path) {
 constexpr double MEAN[CHANNELS] = {0.4914, 0.4822, 0.4465};
 constexpr double STD[CHANNELS] = {0.2470, 0.2435, 0.2616};
  
-// Packs the images at the given row numbers into one batch.
-Batch make_batch(const Dataset &d, const std::vector<size_t> &rows) {
+// Packs the images at the given row numbers into one batch. With rng, each
+// image also gets a random flip and turn (data augmentation); training
+// batches pass one, while accuracy checks leave it out so they see the real
+// photos.
+Batch make_batch(const Dataset &d, const std::vector<size_t> &rows,
+                 std::mt19937 *rng = nullptr,
+                 const augment::Settings &aug = {}) {
   const uint32_t n = uint32_t(rows.size());
   std::vector<double> pixels(size_t(n) * PIXELS);
+  std::vector<double> plain(PIXELS);
  
   Batch b;
   for (size_t k = 0; k < n; k++) {
     const uint8_t *img = &d.X[rows[k] * PIXELS];
     double *out = &pixels[k * PIXELS];
+    double *norm = rng ? plain.data() : out;
  
     for (uint32_t i = 0; i < PIXELS; i++) {
       const uint32_t c = i / (SIDE * SIDE); // which colour this byte is
-      out[i] = (img[i] / 255.0 - MEAN[c]) / STD[c];
+      norm[i] = (img[i] / 255.0 - MEAN[c]) / STD[c];
     }
+    if (rng)
+      augment::random(norm, out, CHANNELS, SIDE, SIDE, aug, *rng);
+ 
     b.Y.push_back(d.Y[rows[k]]);
   }
-  b.X = AD::Value_T(std::move(pixels), {n, PIXELS});
+  b.X = AD::Value_T(std::move(pixels), {n, CHANNELS, SIDE, SIDE});
   return b;
 }
  
@@ -101,13 +112,15 @@ Batch make_batch(const Dataset &d, size_t first, size_t count) {
 }
  
 // Fraction of the first `limit` images the network labels correctly. Checks
-// 1,000 at a time so the whole dataset never has to sit in memory as doubles.
+// 250 at a time: the conv layers' outputs for a batch are kept until the
+// batch is done, and 250 images keeps that under about 100 MB.
 double accuracy(const network &net, const Dataset &d, size_t limit) {
   const size_t n = std::min(limit, d.size());
+  const size_t chunk = 250;
   size_t correct = 0;
  
-  for (size_t start = 0; start < n; start += 1000) {
-    Batch b = make_batch(d, start, std::min<size_t>(1000, n - start));
+  for (size_t start = 0; start < n; start += chunk) {
+    Batch b = make_batch(d, start, std::min<size_t>(chunk, n - start));
     std::vector<uint32_t> guesses = net.prediction(b.X);
     for (size_t i = 0; i < guesses.size(); i++)
       correct += (guesses[i] == b.Y[i]);
@@ -118,10 +131,12 @@ double accuracy(const network &net, const Dataset &d, size_t limit) {
 // ---------------------------------------------------------------------------
 // Training: `epochs` full passes over the training set, in shuffled
 // mini-batches, checking accuracy after each pass. The Adam optimizer
-// updates the weights after every batch.
+// updates the weights after every batch. Every training image gets a random
+// flip and turn each time it is used.
 // ---------------------------------------------------------------------------
 void fit(network &net, AD::Adam &opt, const Dataset &train,
-         const Dataset &test, int epochs, size_t batch_size) {
+         const Dataset &test, int epochs, size_t batch_size,
+         const augment::Settings &aug) {
   std::vector<size_t> order(train.size());
   std::iota(order.begin(), order.end(), 0); // 0, 1, 2, ..., N-1
   std::mt19937 rng(42);
@@ -133,8 +148,10 @@ void fit(network &net, AD::Adam &opt, const Dataset &train,
     double total_loss = 0.0;
     for (size_t start = 0; start < order.size(); start += batch_size) {
       size_t end = std::min(start + batch_size, order.size());
-      Batch batch = make_batch(train, std::vector<size_t>(order.begin() + start,
-                                                          order.begin() + end));
+      Batch batch = make_batch(train,
+                               std::vector<size_t>(order.begin() + start,
+                                                   order.begin() + end),
+                               &rng, aug);
  
       net.zero_grad();
       total_loss += net.accumulate(batch.X, batch.Y) * (end - start);
@@ -190,18 +207,33 @@ int main(int argc, char **argv) {
   std::printf("Loaded %zu training images and %zu test images\n\n",
               train.size(), test.size());
  
-  // 2) Build the network: 3,072 numbers in -> 256 -> 128 -> 10 outputs
-  network net({PIXELS, 256, 128, 10});
+  // 2) Build the network. Three 3x3 convolution layers, each followed by ReLU:
+  //      [3, 32, 32] -> 16 filters, stride 1 -> [16, 32, 32]
+  //                  -> 32 filters, stride 2 -> [32, 16, 16]
+  //                  -> 64 filters, stride 2 -> [64,  8,  8]
+  //    then one fully connected layer from those 4,096 numbers to 10 scores.
+  //    The stride-2 layers shrink the image, so later filters look at
+  //    bigger areas of the photo.
+  //    (The old fully connected network is still available as
+  //    network net({PIXELS, 256, 128, 10});)
+  network net(CHANNELS, SIDE, SIDE,
+              {{/*filters=*/16, /*kernel=*/3, /*stride=*/1, /*pad=*/1},
+               {32, 3, 2, 1},
+               {64, 3, 2, 1}},
+              /*dense=*/{10});
  
-  // 3) Train it with Adam. Adam scales each weight's step by its own
-  // gradient history, so it wants a smaller learning rate than plain SGD.
-  // 3e-4 beat 1e-3 here (51.2% vs 49.7% test accuracy after 5 epochs).
-  AD::Adam opt(net.parameters(), /*lr=*/3e-4);
-  fit(net, opt, train, test, /*epochs=*/10, /*batch_size=*/32);
+  // 3) Train it with Adam, flipping half the training images and turning
+  //    each by up to 15 degrees.
+  augment::Settings aug;
+  aug.flip_chance = 0.5;
+  aug.max_degrees = 15.0;
+ 
+  AD::Adam opt(net.parameters(), /*lr=*/1e-3);
+  fit(net, opt, train, test, /*epochs=*/10, /*batch_size=*/32, aug);
  
   // 4) Use it: ask the trained network about a few test images
   for (size_t i : {0, 1, 2}) {
-    Batch one = make_batch(test, i, 1); // a batch of one image: [1, 3072]
+    Batch one = make_batch(test, i, 1); // a batch of one image: [1, 3, 32, 32]
  
     AD::Value_T probs = AD::softmax(net.run(one.X)); // scores -> probabilities
     uint32_t guess = net.prediction(one.X)[0];

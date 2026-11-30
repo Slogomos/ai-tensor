@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "ai.h"
+#include "augment.h"
 
 using namespace AD;
 
@@ -89,6 +90,78 @@ int main() {
          std::abs(wrong.gradient()[0] + 1.0) < 1e-9 &&
              std::abs(wrong.gradient()[1] - 1.0) < 1e-9);
   expect("confidently wrong loss", std::abs(loss.data()[0] - 40.0) < 1e-9);
+
+  // conv2d with each stride / padding combination the network can use.
+  // Multiplying by a fixed random tensor R before the loss makes every
+  // output element matter differently, so a wrong index would show up.
+  for (uint32_t stride : {1u, 2u})
+    for (uint32_t pad : {0u, 1u}) {
+      Value_T Xc = random_tensor({2, 3, 6, 5}), Wc = random_tensor({4, 3, 3, 3});
+      Value_T bc = random_tensor({4});
+      Value_T out = conv2d(Xc, Wc, bc, stride, pad);
+      Value_T Rc = random_tensor(out.shape());
+      Value_T Mc = random_tensor({uint32_t(out.size() / 2), 3});
+      char name[64];
+      std::snprintf(name, sizeof name, "conv2d stride %u pad %u", stride, pad);
+      check(name, {Xc, Wc, bc}, [&] {
+        return softmax_cross_entropy(matmul(conv2d(Xc, Wc, bc, stride, pad) * Rc, Mc),
+                                     {1, 2});
+      });
+    }
+
+  // A whole conv network: conv -> relu -> conv (stride 2) -> relu -> dense.
+  {
+    network net(2, 6, 6, {{3, 3, 1, 1}, {4, 3, 2, 1}}, {5});
+    Value_T img = random_tensor({3, 2, 6, 6});
+    std::vector<Value_T> wrt = net.parameters();
+    wrt.push_back(img);
+    check("conv network", wrt, [&] {
+      return softmax_cross_entropy(net.run(img), {4, 0, 2});
+    });
+    expect("conv network output shape",
+           net.run(img).shape() == std::vector<uint32_t>{3, 5});
+  }
+
+  // Augmentation: no flip and no turn changes nothing; a flip mirrors each
+  // row; a 90 degree turn moves pixels exactly; turned-away corners are 0.
+  {
+    const size_t C = 2, S = 8;
+    std::vector<double> img(C * S * S), out(C * S * S);
+    for (auto &x : img)
+      x = randFloat(-1.0f, 1.0f);
+    auto px = [&](const std::vector<double> &v, size_t ch, size_t r, size_t c) {
+      return v[(ch * S + r) * S + c];
+    };
+
+    augment::transform(img.data(), out.data(), C, S, S, false, 0.0);
+    bool same = true;
+    for (size_t i = 0; i < img.size(); i++)
+      same = same && std::abs(out[i] - img[i]) < 1e-12;
+    expect("augment: no change", same);
+
+    augment::transform(img.data(), out.data(), C, S, S, true, 0.0);
+    bool mirrored = true;
+    for (size_t ch = 0; ch < C; ch++)
+      for (size_t r = 0; r < S; r++)
+        for (size_t c = 0; c < S; c++)
+          mirrored = mirrored &&
+                     std::abs(px(out, ch, r, c) - px(img, ch, r, S - 1 - c)) < 1e-12;
+    expect("augment: flip", mirrored);
+
+    // Anticlockwise: the right edge of the input becomes the top edge.
+    augment::transform(img.data(), out.data(), C, S, S, false, 90.0);
+    bool turned = true;
+    for (size_t ch = 0; ch < C; ch++)
+      for (size_t r = 0; r < S; r++)
+        for (size_t c = 0; c < S; c++)
+          turned = turned &&
+                   std::abs(px(out, ch, r, c) - px(img, ch, c, S - 1 - r)) < 1e-9;
+    expect("augment: 90 degree turn", turned);
+
+    augment::transform(img.data(), out.data(), C, S, S, false, 45.0);
+    expect("augment: corners filled with 0",
+           px(out, 0, 0, 0) == 0.0 && px(out, 1, S - 1, S - 1) == 0.0);
+  }
 
   // Adam should drive a simple quadratic, sum((w - 3)^2), to its minimum.
   Value_T w(std::vector<double>{0.0, -2.0, 5.0});

@@ -47,12 +47,68 @@ public:
   }
 };
 
+// The settings for one convolution layer. Kernels are square (kernel x kernel).
+//   stride 2 halves the image's width and height, so the network can shrink
+//   the image without a separate pooling layer.
+//   pad adds a border of zeros; pad = kernel / 2 with stride 1 keeps the size.
+struct ConvSpec {
+  uint32_t filters;
+  uint32_t kernel = 3;
+  uint32_t stride = 1;
+  uint32_t pad = 1;
+};
+
+// One convolution layer followed by ReLU. It works on a whole batch at once:
+//   input [N, C, H, W]  ->  output [N, F, OH, OW]
+// Each of the F filters slides a small C x kernel x kernel window over the
+// image, so the same pattern detector is reused at every position.
+class ConvLayer {
+private:
+  ConvSpec spec;
+  AD::Value_T weights; // [F, C, kernel, kernel]
+  AD::Value_T biases;  // [F]
+
+public:
+  ConvLayer(uint32_t in_channels, ConvSpec s) : spec(s) {
+    // Same He-uniform scheme as Layer: each filter sees C * kernel * kernel
+    // inputs, so that is the fan-in.
+    const uint32_t fan_in = in_channels * s.kernel * s.kernel;
+    const float scale = std::sqrt(2.0f / fan_in) * std::sqrt(3.0f);
+
+    std::vector<double> w(size_t(s.filters) * fan_in);
+    for (double &x : w)
+      x = randFloat(-1.0f, 1.0f) * scale;
+
+    weights = AD::Value_T(std::move(w),
+                          {s.filters, in_channels, s.kernel, s.kernel});
+    biases = AD::Value_T(std::vector<double>(s.filters, 0.0), {s.filters});
+  }
+
+  AD::Value_T forward(const AD::Value_T &input) const {
+    return AD::relu(
+        AD::conv2d(input, weights, biases, spec.stride, spec.pad));
+  }
+
+  // The output width (or height) for an input of the given width (or height).
+  uint32_t out_side(uint32_t side) const {
+    return (side + 2 * spec.pad - spec.kernel) / spec.stride + 1;
+  }
+  uint32_t filters() const { return spec.filters; }
+
+  void collect(std::vector<AD::Value_T> &out) const {
+    out.push_back(weights);
+    out.push_back(biases);
+  }
+};
+
 class network {
 private:
+  std::vector<ConvLayer> convs;
   std::vector<Layer> layers;
   std::vector<AD::Value_T> params;
 
 public:
+  // Fully connected only: layerSizes = {inputs, hidden..., outputs}.
   network(const std::vector<uint32_t> &layerSizes) {
     for (size_t i = 0; i < layerSizes.size() - 1; i++)
       layers.emplace_back(layerSizes[i], layerSizes[i + 1]);
@@ -61,9 +117,45 @@ public:
       layer.collect(params);
   }
 
-  // X is [N, inputs], one example per row. Returns [N, outputs] scores.
+  // Convolution layers first, then fully connected ones.
+  //   channels, height, width: the size of one input image
+  //   convSpecs: the convolution layers, in order
+  //   denseSizes: {hidden..., outputs} for the fully connected layers. The
+  //     first one's input size is worked out from the last conv layer.
+  network(uint32_t channels, uint32_t height, uint32_t width,
+          const std::vector<ConvSpec> &convSpecs,
+          const std::vector<uint32_t> &denseSizes) {
+    uint32_t c = channels, h = height, w = width;
+    for (const ConvSpec &s : convSpecs) {
+      AD::OP::check(h + 2 * s.pad >= s.kernel && w + 2 * s.pad >= s.kernel,
+                    "network: image too small for a conv layer");
+      convs.emplace_back(c, s);
+      h = convs.back().out_side(h);
+      w = convs.back().out_side(w);
+      c = s.filters;
+    }
+
+    // The conv output [N, c, h, w] goes straight into the first dense layer:
+    // matmul reads each image's c * h * w numbers as one row.
+    uint32_t in = c * h * w;
+    for (uint32_t out : denseSizes) {
+      layers.emplace_back(in, out);
+      in = out;
+    }
+
+    for (auto &conv : convs)
+      conv.collect(params);
+    for (auto &layer : layers)
+      layer.collect(params);
+  }
+
+  // X is [N, C, H, W] images (or [N, inputs] for a fully connected network).
+  // Returns [N, outputs] scores.
   AD::Value_T run(const AD::Value_T &X) const {
     AD::Value_T activations = X;
+
+    for (const ConvLayer &conv : convs)
+      activations = conv.forward(activations);
 
     for (size_t i = 0; i < layers.size(); i++)
       activations = layers[i].forward(activations, i == layers.size() - 1);
