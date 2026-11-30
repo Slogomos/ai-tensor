@@ -79,9 +79,9 @@ public:
   // Forward and backward pass for a whole batch. Gradients add up in the
   // parameters until zero_grad(). Returns the batch's mean loss.
   double accumulate(const AD::Value_T &X, const std::vector<uint32_t> &labels) {
-    // The tensor cross_entropy_loss takes probabilities, not raw scores,
-    // so softmax comes first.
-    AD::Value_T loss = AD::cross_entropy_loss(AD::softmax(run(X)), labels);
+    // softmax_cross_entropy takes the raw scores and applies softmax itself,
+    // which keeps the gradient correct even for confidently wrong guesses.
+    AD::Value_T loss = AD::softmax_cross_entropy(run(X), labels);
     AD::backward(loss);
 
     return loss.data()[0];

@@ -40,6 +40,46 @@ inline void gemm(size_t M, size_t N, size_t K, const double *A, const double *B,
     }
 }
 
+// C[M, N] += A[M, K] * B^T, where B is stored as [N, K].
+// Reads B's rows directly, so B never has to be transposed into a copy.
+inline void gemm_nt(size_t M, size_t N, size_t K, const double *A,
+                    const double *B, double *C) {
+  for (size_t i = 0; i < M; i++) {
+    const double *a = A + i * K;
+    double *c = C + i * N;
+
+    for (size_t j = 0; j < N; j++) {
+      const double *b = B + j * K;
+      double s = 0.0;
+      // lets the compiler use SIMD for the sum (needs -fopenmp)
+#pragma omp simd reduction(+ : s)
+      for (size_t k = 0; k < K; k++)
+        s += a[k] * b[k];
+      c[j] += s;
+    }
+  }
+}
+
+// C[M, N] += A^T * B[K, N], where A is stored as [K, M].
+// Reads A's columns in place, so A never has to be transposed into a copy.
+// Each row of C is finished before moving on, so it stays in cache.
+inline void gemm_tn(size_t M, size_t N, size_t K, const double *A,
+                    const double *B, double *C) {
+  for (size_t i = 0; i < M; i++) {
+    double *c = C + i * N;
+
+    for (size_t k = 0; k < K; k++) {
+      const double a = A[k * M + i];
+      if (a == 0.0)
+        continue;
+
+      const double *b = B + k * N;
+      for (size_t j = 0; j < N; j++)
+        c[j] += a * b[j];
+    }
+  }
+}
+
 // image-to-column transformation: makes an image (with x, y, channels/colors)
 // into a 2d matrix
 inline void im2col(const double *x, size_t C, size_t H, size_t W, size_t KH,
@@ -123,6 +163,38 @@ inline void backward_cross_entropy(Tensor &self) {
   }
 }
 
+// Softmax of one row of K logits, written to p. Subtracts the max first so
+// exp() never overflows.
+inline void softmax_row(const double *z, size_t K, double *p) {
+  const double mx = *std::max_element(z, z + K);
+  double s = 0.0;
+  for (size_t k = 0; k < K; k++)
+    s += (p[k] = std::exp(z[k] - mx));
+  for (size_t k = 0; k < K; k++)
+    p[k] /= s;
+}
+
+// meta = {N, K}, cache = labels.
+// d(loss)/d(logits) = (softmax(logits) - onehot(label)) / N. This never
+// divides by a probability, so it stays correct even when the network is
+// confidently wrong and the true class's probability underflows to 0.
+inline void backward_softmax_cross_entropy(Tensor &self) {
+  Tensor &z = *self.parents[0];
+  const size_t N = self.meta[0];
+  const size_t K = self.meta[1];
+  const double g = self.gradient[0] / double(N);
+
+  std::vector<double> p(K);
+  for (size_t n = 0; n < N; n++) {
+    softmax_row(z.data.data() + n * K, K, p.data());
+    p[self.cache[n]] -= 1.0;
+
+    double *dz = z.gradient.data() + n * K;
+    for (size_t k = 0; k < K; k++)
+      dz[k] += g * p[k];
+  }
+}
+
 // out[r, m] = A[r, m] + b[m]
 inline void backward_add_bias(Tensor &self) {
   Tensor &A = *self.parents[0];
@@ -149,13 +221,11 @@ inline void backward_matmul(Tensor &self) {
 
   const double *g = self.gradient.data();
 
-  std::vector<double> BT(M * K);
-  transpose(K, M, B.data.data(), BT.data());
-  gemm(N, K, M, g, BT.data(), A.gradient.data());
+  // dA[N, K] += g[N, M] * B^T   (B is [K, M])
+  gemm_nt(N, K, M, g, B.data.data(), A.gradient.data());
 
-  std::vector<double> AT(K*N);
-  transpose(N, K, A.data.data(), AT.data());
-  gemm(K, M, N, AT.data(), g, B.gradient.data());
+  // dB[K, M] += A^T * g[N, M]   (A is [N, K])
+  gemm_tn(K, M, N, A.data.data(), g, B.gradient.data());
 }
 
 inline void backward_conv2d(Tensor &self) {
@@ -220,17 +290,8 @@ inline Value_T softmax(const Value_T &Z) {
   out->data.resize(Z.size());
   out->shape = Z.shape();
 
-  for (size_t r = 0; r < rows; r++) {
-    const double *z = Z.data().data() + r * K;
-    double *p = out->data.data() + r * K;
-    const double mx = *std::max_element(z, z + K);
-    double s = 0.0;
-
-    for (size_t k = 0; k < K; k++)
-      s += (p[k] = std::exp(z[k] - mx));
-    for (size_t k = 0; k < K; k++)
-      p[k] /= s;
-  }
+  for (size_t r = 0; r < rows; r++)
+    OP::softmax_row(Z.data().data() + r * K, K, out->data.data() + r * K);
 
   out->parents = {Z.tensor};
   out->local_backward = &OP::backward_softmax;
@@ -238,6 +299,9 @@ inline Value_T softmax(const Value_T &Z) {
   return Value_T(std::move(out));
 }
 
+// Takes probabilities (the output of softmax). When probs come from softmax,
+// prefer softmax_cross_entropy below: this version loses the gradient for
+// any example whose true-class probability falls below OP::epsilon.
 inline Value_T cross_entropy_loss(const Value_T &probs,
                                   const std::vector<uint32_t> &labels) {
   const uint32_t N = probs.shape().at(0);
@@ -258,6 +322,42 @@ inline Value_T cross_entropy_loss(const Value_T &probs,
   out->cache = labels;
   out->parents = {probs.tensor};
   out->local_backward = &OP::backward_cross_entropy;
+  return Value_T(std::move(out));
+}
+
+// Mean cross-entropy loss computed straight from raw scores (logits [N, K]).
+// Equivalent to cross_entropy_loss(softmax(logits), labels), but uses
+// log-sum-exp in the forward pass and (p - onehot) / N in the backward pass,
+// so it is numerically stable and never loses the gradient.
+inline Value_T softmax_cross_entropy(const Value_T &logits,
+                                     const std::vector<uint32_t> &labels) {
+  OP::check(!logits.shape().empty(),
+            "AD::softmax_cross_entropy: logits must be [N, K]");
+  const uint32_t N = logits.shape()[0];
+  const uint32_t K = static_cast<uint32_t>(logits.size() / N);
+  OP::check(labels.size() == N,
+            "AD::softmax_cross_entropy: need one label per row");
+
+  double loss = 0.0;
+  for (size_t n = 0; n < N; n++) {
+    OP::check(labels[n] < K, "AD::softmax_cross_entropy: label out of range");
+    const double *z = logits.data().data() + n * K;
+    const double mx = *std::max_element(z, z + K);
+    double s = 0.0;
+    for (size_t k = 0; k < K; k++)
+      s += std::exp(z[k] - mx);
+
+    // -log(softmax(z)[label]) = log(sum(exp(z))) - z[label]
+    loss += mx + std::log(s) - z[labels[n]];
+  }
+
+  auto out = std::make_shared<Tensor>();
+  out->data = {loss / double(N)};
+  out->shape = {1};
+  out->meta = {N, K};
+  out->cache = labels;
+  out->parents = {logits.tensor};
+  out->local_backward = &OP::backward_softmax_cross_entropy;
   return Value_T(std::move(out));
 }
 
@@ -360,19 +460,22 @@ struct Adam {
 
   void step() {
     t++;
-    const double bc1 = 1.0 - std::pow(beta1, double(t));
-    const double bc2 = 1.0 - std::pow(beta2, double(t));
+    // Bias corrections, folded into two constants so the inner loop only
+    // does multiplies (plus one sqrt and one divide).
+    const double step_size = lr / (1.0 - std::pow(beta1, double(t)));
+    const double inv_bc2 = 1.0 / (1.0 - std::pow(beta2, double(t)));
     for (size_t i = 0; i < params.size(); i++) {
       Tensor &p = *params[i].tensor;
       if (p.gradient.size() != p.data.size())
         continue;
       m[i].resize(p.data.size(), 0.0);
       v[i].resize(p.data.size(), 0.0);
+      double *mi = m[i].data(), *vi = v[i].data();
       for (size_t j = 0; j < p.data.size(); j++) {
         const double g = p.gradient[j];
-        m[i][j] = beta1 * m[i][j] + (1.0 - beta1) * g;
-        v[i][j] = beta2 * v[i][j] + (1.0 - beta2) * g * g;
-        p.data[j] -= lr * (m[i][j] / bc1) / (std::sqrt(v[i][j] / bc2) + eps);
+        mi[j] = beta1 * mi[j] + (1.0 - beta1) * g;
+        vi[j] = beta2 * vi[j] + (1.0 - beta2) * g * g;
+        p.data[j] -= step_size * mi[j] / (std::sqrt(vi[j] * inv_bc2) + eps);
       }
       std::fill(p.gradient.begin(), p.gradient.end(), 0.0);
     }
